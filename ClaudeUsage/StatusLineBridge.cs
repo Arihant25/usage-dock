@@ -2,7 +2,9 @@ using System;
 using System.Globalization;
 using System.IO;
 using System.Text;
+using System.Linq;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 
 namespace ClaudeUsage;
 
@@ -46,7 +48,7 @@ internal static class StatusLineBridge
                 summary = Summarize(rl);
                 try
                 {
-                    Save(rl);
+                    Save(rl, doc.RootElement.TryGetProperty("session_id", out var sid) && sid.ValueKind == JsonValueKind.String ? sid.GetString() : null);
                 }
                 catch
                 {
@@ -77,113 +79,140 @@ internal static class StatusLineBridge
         return 0;
     }
 
-    private static void Save(JsonElement incoming)
+    private static void Save(JsonElement incoming, string? sessionId)
     {
         var path = AppInfo.DataFile;
         Directory.CreateDirectory(Path.GetDirectoryName(path)!);
 
-        // Several Claude Code sessions can be open at once, and an idle one re-renders its status
-        // line with the numbers it last saw. Merge so an older snapshot never overwrites a newer one.
-        JsonDocument? existingDoc = null;
+        JsonObject? existing = null;
         try
         {
             if (File.Exists(path))
             {
                 using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-                existingDoc = JsonDocument.Parse(fs);
+                existing = JsonNode.Parse(fs) as JsonObject;
             }
         }
         catch
         {
-            existingDoc = null;
+            existing = null;
         }
 
+        var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        var data = Merge(existing, JsonNode.Parse(incoming.GetRawText())!.AsObject(), sessionId, now);
+
+        // Write-then-rename so the extension never reads a half-written file.
+        var tmp = path + "." + Environment.ProcessId.ToString(CultureInfo.InvariantCulture) + ".tmp";
         try
         {
-            JsonElement existing = default;
-            existingDoc?.RootElement.TryGetProperty("rate_limits", out existing);
-
-            using var buffer = new MemoryStream();
-            using (var w = new Utf8JsonWriter(buffer))
-            {
-                w.WriteStartObject();
-                w.WriteNumber("updated", DateTimeOffset.UtcNow.ToUnixTimeSeconds());
-                w.WritePropertyName("rate_limits");
-                w.WriteStartObject();
-                foreach (var prop in incoming.EnumerateObject())
-                {
-                    w.WritePropertyName(prop.Name);
-                    PickNewer(prop.Value, existing, prop.Name).WriteTo(w);
-                }
-
-                w.WriteEndObject();
-                w.WriteEndObject();
-            }
-
-            // Write-then-rename so the extension never reads a half-written file.
-            var tmp = path + "." + Environment.ProcessId.ToString(CultureInfo.InvariantCulture) + ".tmp";
-            try
-            {
-                File.WriteAllBytes(tmp, buffer.ToArray());
-                File.Move(tmp, path, overwrite: true);
-            }
-            finally
-            {
-                try
-                {
-                    File.Delete(tmp);
-                }
-                catch
-                {
-                }
-            }
+            File.WriteAllText(tmp, data.ToJsonString());
+            File.Move(tmp, path, overwrite: true);
         }
         finally
         {
-            existingDoc?.Dispose();
+            try
+            {
+                File.Delete(tmp);
+            }
+            catch
+            {
+            }
         }
     }
+
+    private const long ForgetSessionsAfter = 7 * 24 * 3600;
 
     /// <summary>
-    /// Within one window usage only goes up, so the saved value wins if it belongs to the same
-    /// window with more usage. A reading for a window that has already reset is a leftover from an
-    /// idle session, so the saved value wins over that too. Any other reading is taken, including
-    /// one whose window resets earlier than the saved one: that happens when the user switches
-    /// Claude accounts, and each account has its own windows.
+    /// Several Claude Code sessions can be open at once, and an idle one keeps redrawing its status
+    /// line with the numbers it last saw, which may be out of date. Usage can't be trusted to only
+    /// go up (a usage reset or a switch to another account lowers it), so instead the file
+    /// remembers what each session last reported and when that last changed. A session whose
+    /// numbers changed has news; one repeating the same numbers is only redrawing. The saved
+    /// reading is replaced only by one that changed more recently, or by a newer reading from the
+    /// session that wrote it.
     /// </summary>
-    private static JsonElement PickNewer(JsonElement incoming, JsonElement existingLimits, string name)
+    internal static JsonObject Merge(JsonObject? existing, JsonObject incoming, string? sessionId, long now)
     {
-        if (existingLimits.ValueKind != JsonValueKind.Object ||
-            !existingLimits.TryGetProperty(name, out var old) || old.ValueKind != JsonValueKind.Object ||
-            incoming.ValueKind != JsonValueKind.Object)
+        var sessions = existing?["sessions"] as JsonObject ?? new JsonObject();
+        var savedLimits = existing?["rate_limits"] as JsonObject;
+        var savedChanged = existing?["changed"]?.GetValue<long>() ?? 0;
+        var savedSource = existing?["source"]?.GetValue<string>();
+
+        long incomingChanged;
+        if (sessionId is null)
         {
-            return incoming;
+            incomingChanged = now;
+        }
+        else
+        {
+            var previous = sessions[sessionId] as JsonObject;
+            if (previous?["rate_limits"] is JsonObject prevLimits)
+            {
+                incomingChanged = SameReading(prevLimits, incoming) ? previous["changed"]?.GetValue<long>() ?? 0 : now;
+            }
+            else
+            {
+                // First time this session is seen. Without a history its numbers could be a stale
+                // redraw, so they only win against a saved reading that is just as unknown.
+                incomingChanged = savedLimits is null ? now : 0;
+            }
+
+            sessions[sessionId] = new JsonObject
+            {
+                ["rate_limits"] = incoming.DeepClone(),
+                ["changed"] = incomingChanged,
+                ["seen"] = now,
+            };
         }
 
-        var inReset = Number(incoming, "resets_at");
-        var oldReset = Number(old, "resets_at");
-        if (inReset is null || oldReset is null)
+        foreach (var stale in sessions.Where(kv => now - (kv.Value?["seen"]?.GetValue<long>() ?? 0) > ForgetSessionsAfter).Select(kv => kv.Key).ToList())
         {
-            return incoming;
+            sessions.Remove(stale);
         }
 
-        // resets_at can jitter by a second between responses; treat that as the same window.
-        if (oldReset > inReset + 60 && inReset <= DateTimeOffset.UtcNow.ToUnixTimeSeconds())
+        // On a tie (two sessions neither of which has changed yet) keep the session that wrote the
+        // saved reading, so the Dock doesn't flip between them.
+        var take = savedLimits is null || incomingChanged > savedChanged ||
+                   (incomingChanged == savedChanged && (savedSource is null || savedSource == sessionId));
+        return new JsonObject
         {
-            return old;
-        }
-
-        if (Math.Abs(oldReset.Value - inReset.Value) <= 60 &&
-            (Number(old, "used_percentage") ?? 0) > (Number(incoming, "used_percentage") ?? 0))
-        {
-            return old;
-        }
-
-        return incoming;
+            ["updated"] = now,
+            ["rate_limits"] = take ? incoming.DeepClone() : savedLimits!.DeepClone(),
+            ["changed"] = take ? incomingChanged : savedChanged,
+            ["source"] = take ? sessionId : savedSource,
+            ["sessions"] = sessions.DeepClone(),
+        };
     }
 
-    private static double? Number(JsonElement obj, string name) =>
-        obj.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.Number ? v.GetDouble() : null;
+    /// <summary>Same percentages and reset times (which can jitter by a second between responses).</summary>
+    private static bool SameReading(JsonObject a, JsonObject b)
+    {
+        foreach (var name in a.Select(kv => kv.Key).Union(b.Select(kv => kv.Key)))
+        {
+            var x = a[name] as JsonObject;
+            var y = b[name] as JsonObject;
+            if (x is null || y is null)
+            {
+                if (x is not null || y is not null)
+                {
+                    return false;
+                }
+
+                continue;
+            }
+
+            if (Num(x, "used_percentage") != Num(y, "used_percentage") ||
+                Math.Abs((Num(x, "resets_at") ?? 0) - (Num(y, "resets_at") ?? 0)) > 60)
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static double? Num(JsonObject o, string name) =>
+        o[name] is JsonValue v && v.TryGetValue<double>(out var d) ? d : null;
 
     private static string Summarize(JsonElement rl)
     {
