@@ -66,19 +66,19 @@ internal sealed partial class ConnectCommand : InvokableCommand
         Icon = new IconInfo(AppInfo.Glyph(connect ? 0xE71B : 0xE8BB));
     }
 
-    public override ICommandResult Invoke()
+    public override ICommandResult Invoke() => CommandResult.ShowToast(Run(_connect));
+
+    /// <summary>Connects or disconnects and returns the message to show.</summary>
+    public static string Run(bool connect)
     {
-        string message;
         try
         {
-            message = _connect ? ClaudeSettingsConnector.Connect() : ClaudeSettingsConnector.Disconnect();
+            return connect ? ClaudeSettingsConnector.Connect() : ClaudeSettingsConnector.Disconnect();
         }
         catch (Exception ex)
         {
-            message = $"Could not update Claude Code settings: {ex.Message}";
+            return $"Could not update Claude Code settings: {ex.Message}";
         }
-
-        return CommandResult.ShowToast(message);
     }
 }
 
@@ -146,6 +146,7 @@ public sealed partial class ClaudeUsageCommandsProvider : CommandProvider
         Id = AppInfo.ProviderId;
         DisplayName = AppInfo.DisplayName;
         Icon = IconHelpers.FromRelativePath("Assets\\StoreLogo.png");
+        Settings = new SetupSettings(_service);
     }
 
     // Command Palette asks for commands and bands each time it connects, and this process

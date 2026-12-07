@@ -23,6 +23,7 @@ internal static class AppInfo
     public const string DetailsId = "claudeusagedock.details";
     public const string ConnectId = "claudeusagedock.connect";
     public const string DisconnectId = "claudeusagedock.disconnect";
+    public const string SetupId = "claudeusagedock.setup";
 
     /// <summary>App execution alias declared in Package.appxmanifest.</summary>
     public const string BridgeAlias = "claude-usage-bridge.exe";

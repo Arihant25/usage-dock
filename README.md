@@ -31,7 +31,7 @@ Requires Windows 10/11, [PowerToys](https://github.com/microsoft/PowerToys) with
 
 **[Get it from the Microsoft Store](https://apps.microsoft.com/detail/9NR3VBPN0XNM)**.
 
-After installing, open Command Palette and run **Connect Usage Dock to Claude Code**. Then right-click the Dock, choose **Edit**, and add the **Usage Dock** band.
+After installing, open Command Palette and run **Connect Usage Dock to Claude Code**, or press **Connect to Claude Code** under Command Palette Settings > Extensions > Usage Dock. Then right-click the Dock, choose **Edit**, and add the **Usage Dock** band.
 
 <details>
 <summary>Install from GitHub instead</summary>
@@ -71,6 +71,7 @@ The bridge writes `%USERPROFILE%\.claude-usage-dock\usage.json` atomically and t
 ### Good to know
 
 - **Disconnect before uninstalling.** Windows gives MSIX packages no uninstall hook, so the extension can't remove the bridge from your status line command on its own. Run `claude-usage-bridge.exe --disconnect` (or the **Disconnect** command) first.
+- If the numbers look wrong, Command Palette Settings > Extensions > Usage Dock shows whether the bridge is connected, which files it uses and when the last reading arrived.
 - Numbers update while Claude Code is getting responses. Usage on claude.ai or the desktop app counts toward the same limits, but it only appears after your next Claude Code response.
 - `rate_limits` is only sent for Claude Pro and Max subscribers, starting with the first response in a session.
 - If you set `CLAUDE_CONFIG_DIR` only in your shell profile, Command Palette can't see it. Run `claude-usage-bridge.exe --connect` from that shell instead.
@@ -100,6 +101,7 @@ The output goes to `out/<platform>/`. The certificate subject must match `Publis
 |---|---|
 | `Program.cs` | Entry point. Runs as a COM server when Command Palette launches it, and as the bridge or CLI otherwise |
 | `StatusLineBridge.cs` | Reads stdin, merges and saves the snapshot, passes the JSON through or prints a summary |
+| `SetupSettings.cs` | Connect button and status on the extension's page in Command Palette Settings |
 | `ClaudeSettingsConnector.cs` | Connect and disconnect edits to Claude Code's `statusLine` |
 | `UsageService.cs` | Watches the snapshot file (debounced) and ticks every 30 s so countdowns stay current |
 | `ClaudeUsageCommandsProvider.cs` | Dock band, labels and palette commands |
