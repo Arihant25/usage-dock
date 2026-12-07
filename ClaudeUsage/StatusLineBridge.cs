@@ -153,8 +153,10 @@ internal static class StatusLineBridge
             else
             {
                 // First time this session is seen. Without a history its numbers could be a stale
-                // redraw, so they only win against a saved reading that is just as unknown.
-                incomingChanged = savedLimits is null ? now : 0;
+                // redraw, so they only win against a saved reading that is just as unknown, or
+                // when the reading itself shows that it is the newer one.
+                var sourceSeen = savedSource is not null ? sessions[savedSource]?["seen"]?.GetValue<long>() ?? 0 : 0;
+                incomingChanged = savedLimits is null || IsNewer(savedLimits, incoming, now - sourceSeen > SourceSilentAfter) ? now : 0;
             }
 
             sessions[sessionId] = new JsonObject
@@ -182,6 +184,38 @@ internal static class StatusLineBridge
             ["source"] = take ? sessionId : savedSource,
             ["sessions"] = sessions.DeepClone(),
         };
+    }
+
+    /// <summary>A session that wrote the saved reading and has not reported for this long is taken to be closed or idle.</summary>
+    private const long SourceSilentAfter = 10 * 60;
+
+    /// <summary>
+    /// Whether a reading from a session with no history is newer than the saved one. Reset times
+    /// only move forward, so a later reset time means a window has rolled over since the saved
+    /// reading was taken. Without that, the saved reading is kept while its session is still
+    /// reporting. Once that session has gone quiet nothing would ever correct the saved numbers,
+    /// so a different reading wins unless one of its windows is older than the saved one.
+    /// </summary>
+    private static bool IsNewer(JsonObject saved, JsonObject incoming, bool sourceSilent)
+    {
+        if (SameReading(saved, incoming))
+        {
+            return false;
+        }
+
+        var later = false;
+        var earlier = false;
+        foreach (var (name, node) in incoming)
+        {
+            if (node is JsonObject x && saved[name] is JsonObject y &&
+                Num(x, "resets_at") is { } incomingReset && Num(y, "resets_at") is { } savedReset)
+            {
+                later |= incomingReset - savedReset > 60;
+                earlier |= savedReset - incomingReset > 60;
+            }
+        }
+
+        return later || (sourceSilent && !earlier);
     }
 
     /// <summary>Same percentages and reset times (which can jitter by a second between responses).</summary>
